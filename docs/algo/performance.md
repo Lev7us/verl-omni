@@ -54,14 +54,22 @@ validation rejects sequence parallelism. Inference keeps its existing input/outp
 opt-in still works, but retaining those outputs reintroduces trajectory-length
 dependent output memory.
 
-Direct engine callers can assign `enable_timestep_staging` and
-`timestep_staging_chunk_size` as non-tensor metadata on a training batch.
-The public actor worker reads both settings from the actor configuration.
+Set `actor_rollout_ref.actor.timestep_staging_prefetch=true` to overlap one
+future chunk's host-to-device copy with actor computation on CUDA. The copy stream
+alternates between two pinned host slots and two device slots. It waits for the
+last backward that used a slot before overwriting its device inputs. Each slot
+holds one chunk's timestep fields, including the extra PPO endpoint. The
+full CPU trajectory and the per-micro-batch shared conditioning are unchanged.
 
-Transfers are synchronous: there is no prefetch, pinned-memory pool, or overlap
-guarantee. Full CPU trajectory storage is unchanged. Measure both peak allocated/
-reserved device memory and update time on the intended workload before choosing
-this memory-for-transfer-cost tradeoff; staging is not a throughput guarantee.
+Prefetch defaults to false. Transfers use synchronous staging on other devices,
+with a single chunk, or when the caller requests retained model outputs.
+Diffusion DPO does not support prefetch. Direct engine callers can pass
+`enable_timestep_staging`, `timestep_staging_chunk_size`, and
+`timestep_staging_prefetch` as non-tensor training batch metadata. The public
+actor worker reads these settings from the actor configuration.
+
+Measure actor update time, full training step time, and peak pinned and device
+memory on the intended workload before enabling prefetch in a recipe.
 
 ## DAPO Phase 1: LoRA Training on Qwen3-Omni Thinker AVQA
 
