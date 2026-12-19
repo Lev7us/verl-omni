@@ -20,7 +20,7 @@ import logging
 import os
 import warnings
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from typing import Any, Callable, Iterator, Optional
 
 import torch
@@ -34,7 +34,7 @@ from verl.trainer.config import CheckpointConfig
 from verl.utils import tensordict_utils as tu
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
 from verl.utils.debug import log_gpu_memory_usage
-from verl.utils.device import get_device_id, get_device_name
+from verl.utils.device import get_device_id, get_device_name, get_torch_device, is_cuda_available
 from verl.utils.fsdp_utils import (
     CPUOffloadPolicy,
     FSDPModule,
@@ -932,17 +932,14 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                 raise ValueError(f"Timestep staging requires CPU inputs without gradients, got {key!r}.")
         return step_fields, shared_keys
 
-    def _iter_staged_steps(
+    def _iter_synchronous_steps(
         self,
         micro_batch: TensorDict,
         step_fields: dict[str, int],
-        shared_keys: list[str],
         num_steps: int,
         chunk_size: int,
-    ) -> Iterator[TensorDict]:
-        """Yield timestep views whose shared storage must be treated as read-only."""
+    ) -> Iterator[dict[str, torch.Tensor]]:
         device = get_device_id()
-        shared = micro_batch.select(*shared_keys, strict=False).to(device)
         trailing_endpoints = {}
         for start in range(0, num_steps, chunk_size):
             end = min(start + chunk_size, num_steps)
@@ -957,12 +954,100 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                     staged[key] = torch.cat((previous, staged[key]), dim=1)
                     del previous
             for offset in range(end - start):
-                step_batch = shared.clone(recurse=False)
-                for key, width in step_fields.items():
-                    step_batch[key] = staged[key] if chunk_size == 1 else staged[key][:, offset : offset + width]
-                yield step_batch
-                del step_batch
+                yield {
+                    key: staged[key] if chunk_size == 1 else staged[key][:, offset : offset + width]
+                    for key, width in step_fields.items()
+                }
             del staged
+
+    def _iter_prefetched_steps(
+        self,
+        micro_batch: TensorDict,
+        step_fields: dict[str, int],
+        num_steps: int,
+        chunk_size: int,
+    ) -> Iterator[dict[str, torch.Tensor]]:
+        device = get_device_id()
+        torch_device = get_torch_device()
+        compute_stream = torch_device.current_stream(device)
+        copy_stream = torch_device.Stream(device=device)
+        sources = {key: micro_batch[key].movedim(1, 0) for key in step_fields}
+        host_slots = [{}, {}]
+        device_slots = [{}, {}]
+        ready = [torch_device.Event(), torch_device.Event()]
+        consumed = [torch_device.Event(), torch_device.Event()]
+
+        def stage(start: int, slot: int) -> dict[str, torch.Tensor]:
+            count = min(chunk_size, num_steps - start)
+            reused = start >= 2 * chunk_size
+            if reused:
+                # Host writes must wait for DMA reads of this pinned slot.
+                ready[slot].synchronize()
+
+            with torch_device.stream(copy_stream):
+                if reused:
+                    # Forward and backward may still read the matching device slot.
+                    copy_stream.wait_event(consumed[slot])
+                staged = {}
+                for key, width in step_fields.items():
+                    source = sources[key]
+                    capacity = chunk_size + width - 1
+                    if not reused:
+                        shape = (capacity, *source.shape[1:])
+                        host_slots[slot][key] = torch.empty(shape, dtype=source.dtype, device="cpu", pin_memory=True)
+                        buffer = torch.empty(shape, dtype=source.dtype, device=device)
+                        buffer.record_stream(compute_stream)
+                        device_slots[slot][key] = buffer
+
+                    length = count + width - 1
+                    host = host_slots[slot][key][:length]
+                    buffer = device_slots[slot][key][:length]
+                    # Adjacent multi-step chunks share a latent endpoint already on device.
+                    skip = int(start > 0 and chunk_size > 1 and width == 2)
+                    if skip:
+                        buffer[:1].copy_(device_slots[1 - slot][key][chunk_size : chunk_size + 1])
+                    host[skip:].copy_(source[start + skip : start + length])
+                    buffer[skip:].copy_(host[skip:], non_blocking=True)
+                    staged[key] = buffer.movedim(0, 1)
+                ready[slot].record(copy_stream)
+            return staged
+
+        slot = 0
+        current = stage(0, slot)
+        for start in range(0, num_steps, chunk_size):
+            next_start = start + chunk_size
+            next_chunk = None
+            compute_stream.wait_event(ready[slot])
+            for offset in range(min(chunk_size, num_steps - start)):
+                yield {key: current[key][:, offset : offset + width] for key, width in step_fields.items()}
+                if offset == 0 and next_start < num_steps:
+                    # Queue the lookahead after compute for this chunk has started.
+                    next_chunk = stage(next_start, 1 - slot)
+            consumed[slot].record(compute_stream)
+            if next_chunk is None:
+                # Retire both slots before opening the next micro-batch.
+                consumed[slot].synchronize()
+                return
+            current, slot = next_chunk, 1 - slot
+
+    def _iter_staged_steps(
+        self,
+        micro_batch: TensorDict,
+        step_fields: dict[str, int],
+        shared_keys: list[str],
+        num_steps: int,
+        chunk_size: int,
+        *,
+        prefetch: bool = False,
+    ) -> Iterator[TensorDict]:
+        """Yield read-only timestep views for one forward/backward at a time."""
+        shared = micro_batch.select(*shared_keys, strict=False).to(get_device_id())
+        iter_steps = self._iter_prefetched_steps if prefetch else self._iter_synchronous_steps
+        for fields in iter_steps(micro_batch, step_fields, num_steps, chunk_size):
+            step_batch = shared.clone(recurse=False)
+            step_batch.update(fields)
+            yield step_batch
+            del step_batch, fields
 
     def get_per_tensor_param_shard(self, **kwargs):
         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* shard
@@ -1055,6 +1140,13 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                 raise ValueError("timestep_staging_chunk_size must be a positive integer.")
         num_timesteps = int(data[timesteps_key].shape[1])
         return_model_output = tu.get_non_tensor_data(data, "return_model_output", default=False)
+        prefetch = (
+            stage_inputs
+            and num_timesteps > chunk_size
+            and is_cuda_available
+            and not return_model_output
+            and tu.get_non_tensor_data(data, "timestep_staging_prefetch", default=False)
+        )
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
         tu.assign_non_tensor(data, use_dynamic_bsz=False)
 
@@ -1074,13 +1166,13 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             tu.assign_non_tensor(micro_batch, gradient_accumulation_steps=gradient_accumulation_steps)
             if stage_inputs:
                 timestep_batches = self._iter_staged_steps(
-                    micro_batch, step_fields, shared_keys, num_timesteps, chunk_size
+                    micro_batch, step_fields, shared_keys, num_timesteps, chunk_size, prefetch=prefetch
                 )
             else:
                 timestep_batches = itertools.repeat(micro_batch.to(get_device_id()), num_timesteps)
             meta_info_lst = {"model_output": [], "loss": [], "metrics": []}
             # Forward and backward for each timestep
-            with ctx:
+            with ctx, closing(timestep_batches) if prefetch else nullcontext():
                 for step, step_batch in enumerate(timestep_batches):
                     is_last = micro_idx == n_micro - 1 and step == num_timesteps - 1
                     sync_ctx = self._gradient_sync_context(is_last_micro_batch=is_last) if defer_sync else nullcontext()

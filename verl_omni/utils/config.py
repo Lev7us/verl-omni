@@ -357,13 +357,12 @@ def _validate_diffusion_colocate_async(config: Any) -> None:
         raise ValueError("colocate_async requires train_batch_size divisible by ppo_mini_batch_size")
 
 
-def validate_config(config: Any) -> None:
-    """Validate configuration values that otherwise trigger silent fallbacks."""
-    if _select(config, "reward.streaming") is not None:
-        from verl_omni.workers.config.reward import streaming_reward_enabled
-
-        streaming_reward_enabled(config)
-
+def _validate_timestep_staging(config: Any) -> None:
+    if _select(config, "actor_rollout_ref.actor.timestep_staging_prefetch", False):
+        if not _select(config, "actor_rollout_ref.actor.enable_timestep_staging", False):
+            raise ValueError("actor.timestep_staging_prefetch requires enable_timestep_staging=true.")
+        if _select(config, "actor_rollout_ref.model.model_type") == "diffusion_dpo_model":
+            raise ValueError("Diffusion DPO does not support actor.timestep_staging_prefetch.")
     chunk_size = _select(config, "actor_rollout_ref.actor.timestep_staging_chunk_size", 1)
     if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
         raise ValueError("actor.timestep_staging_chunk_size must be a positive integer.")
@@ -376,6 +375,15 @@ def validate_config(config: Any) -> None:
     elif chunk_size != 1:
         raise ValueError("actor.timestep_staging_chunk_size requires enable_timestep_staging=true.")
 
+
+def validate_config(config: Any) -> None:
+    """Validate configuration values that otherwise trigger silent fallbacks."""
+    if _select(config, "reward.streaming") is not None:
+        from verl_omni.workers.config.reward import streaming_reward_enabled
+
+        streaming_reward_enabled(config)
+
+    _validate_timestep_staging(config)
     _validate_expert_parallel(config)
 
     _validate_delta_sharded(config)

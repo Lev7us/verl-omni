@@ -269,6 +269,8 @@ class FSDPDiffusionActorConfig(DiffusionActorConfig):
     enable_timestep_staging: bool = False
     # Maximum number of timesteps transferred together when staging is enabled.
     timestep_staging_chunk_size: int = 1
+    # Double-buffer staged training inputs on CUDA.
+    timestep_staging_prefetch: bool = False
     # Defer FSDP reduce-scatter until the last (micro-batch, timestep) backward.
     # Off by default: unsharded grads sit on GPU until that last backward.
     use_no_sync_for_gradient_accumulation: bool = False
