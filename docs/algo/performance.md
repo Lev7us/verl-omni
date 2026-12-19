@@ -61,11 +61,19 @@ last backward that used a slot before overwriting its device inputs. Each slot
 holds one chunk's timestep fields, including the extra PPO endpoint. The
 full CPU trajectory and the per-micro-batch shared conditioning are unchanged.
 
+With prefetch enabled, `actor_rollout_ref.actor.timestep_pinned_pool_max_bytes`
+can retain a reusable pinned host arena for both slots on each actor worker.
+The default `0` keeps per-micro-batch allocations. The cap includes the arena's
+size-class rounding and applies only to this arena. If the next transfer exceeds
+the limit or the previous copy still owns the arena, the worker stages that
+micro-batch synchronously. Cancelling a micro-batch leaves its arena unavailable
+until the copy stream reaches the completion event.
+
 Prefetch defaults to false. Transfers use synchronous staging on other devices,
 with a single chunk, or when the caller requests retained model outputs.
 Diffusion DPO does not support prefetch. Direct engine callers can pass
-`enable_timestep_staging`, `timestep_staging_chunk_size`, and
-`timestep_staging_prefetch` as non-tensor training batch metadata. The public
+`enable_timestep_staging`, `timestep_staging_chunk_size`, `timestep_staging_prefetch`,
+and `timestep_pinned_pool_max_bytes` as non-tensor training batch metadata. The public
 actor worker reads these settings from the actor configuration.
 
 Measure actor update time, full training step time, and peak pinned and device

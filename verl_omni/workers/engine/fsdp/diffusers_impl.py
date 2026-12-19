@@ -74,6 +74,7 @@ from verl_omni.utils.fsdp_utils import apply_fsdp2
 from verl_omni.workers.config import DiffusionModelConfig
 from verl_omni.workers.engine.lora_adapter_mixin import LoRAAdapterMixin
 from verl_omni.workers.engine.lora_export import export_lora_for_sync
+from verl_omni.workers.utils.pinned_staging import PinnedStagingPool
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -145,6 +146,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             config: Configuration object with FSDP and model settings.
         """
         super().__init__()
+        self._pinned_staging_pool = PinnedStagingPool()
 
         self.model_config = model_config
         self.engine_config = engine_config
@@ -966,13 +968,70 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         step_fields: dict[str, int],
         num_steps: int,
         chunk_size: int,
+        host_pool_bytes: int = 0,
+    ) -> Iterator[dict[str, torch.Tensor]]:
+        torch_device = get_torch_device()
+        device = get_device_id()
+        copy_stream = torch_device.Stream(device=device)
+        if not host_pool_bytes:
+            yield from self._iter_double_buffered_steps(micro_batch, step_fields, num_steps, chunk_size, copy_stream)
+            return
+
+        layout = {}
+        slot_bytes = 0
+        for key, width in step_fields.items():
+            value = micro_batch[key]
+            shape = torch.Size((chunk_size + width - 1, value.shape[0], *value.shape[2:]))
+            nbytes = shape.numel() * value.element_size()
+            layout[key] = (slot_bytes, nbytes, shape, value.dtype)
+            slot_bytes += (nbytes + 63) // 64 * 64
+
+        drained = False
+
+        def record_completion():
+            if drained:
+                return None
+            completion = torch_device.Event()
+            completion.record(copy_stream)
+            return completion
+
+        with self._pinned_staging_pool.borrow(2 * slot_bytes, host_pool_bytes, record_completion) as arena:
+            if arena is None:
+                logger.debug(
+                    "Pinned staging arena unavailable for %d bytes with limit %d; staging synchronously",
+                    2 * slot_bytes,
+                    host_pool_bytes,
+                )
+                yield from self._iter_synchronous_steps(micro_batch, step_fields, num_steps, chunk_size)
+                return
+            host_slots = [
+                {
+                    key: arena[base + offset : base + offset + nbytes].view(dtype).view(shape)
+                    for key, (offset, nbytes, shape, dtype) in layout.items()
+                }
+                for base in (0, slot_bytes)
+            ]
+            yield from self._iter_double_buffered_steps(
+                micro_batch, step_fields, num_steps, chunk_size, copy_stream, host_slots
+            )
+            # The final compute event depends on the final copy event.
+            drained = True
+
+    def _iter_double_buffered_steps(
+        self,
+        micro_batch: TensorDict,
+        step_fields: dict[str, int],
+        num_steps: int,
+        chunk_size: int,
+        copy_stream: torch.Stream,
+        host_slots: list[dict[str, torch.Tensor]] | None = None,
     ) -> Iterator[dict[str, torch.Tensor]]:
         device = get_device_id()
         torch_device = get_torch_device()
         compute_stream = torch_device.current_stream(device)
-        copy_stream = torch_device.Stream(device=device)
         sources = {key: micro_batch[key].movedim(1, 0) for key in step_fields}
-        host_slots = [{}, {}]
+        if host_slots is None:
+            host_slots = [{}, {}]
         device_slots = [{}, {}]
         ready = [torch_device.Event(), torch_device.Event()]
         consumed = [torch_device.Event(), torch_device.Event()]
@@ -994,7 +1053,10 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                     capacity = chunk_size + width - 1
                     if not reused:
                         shape = (capacity, *source.shape[1:])
-                        host_slots[slot][key] = torch.empty(shape, dtype=source.dtype, device="cpu", pin_memory=True)
+                        if key not in host_slots[slot]:
+                            host_slots[slot][key] = torch.empty(
+                                shape, dtype=source.dtype, device="cpu", pin_memory=True
+                            )
                         buffer = torch.empty(shape, dtype=source.dtype, device=device)
                         buffer.record_stream(compute_stream)
                         device_slots[slot][key] = buffer
@@ -1039,15 +1101,18 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         chunk_size: int,
         *,
         prefetch: bool = False,
+        host_pool_bytes: int = 0,
     ) -> Iterator[TensorDict]:
         """Yield read-only timestep views for one forward/backward at a time."""
         shared = micro_batch.select(*shared_keys, strict=False).to(get_device_id())
-        iter_steps = self._iter_prefetched_steps if prefetch else self._iter_synchronous_steps
-        for fields in iter_steps(micro_batch, step_fields, num_steps, chunk_size):
-            step_batch = shared.clone(recurse=False)
-            step_batch.update(fields)
-            yield step_batch
-            del step_batch, fields
+        args = (micro_batch, step_fields, num_steps, chunk_size)
+        steps = self._iter_prefetched_steps(*args, host_pool_bytes) if prefetch else self._iter_synchronous_steps(*args)
+        with closing(steps):
+            for fields in steps:
+                step_batch = shared.clone(recurse=False)
+                step_batch.update(fields)
+                yield step_batch
+                del step_batch, fields
 
     def get_per_tensor_param_shard(self, **kwargs):
         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* shard
@@ -1147,6 +1212,7 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             and not return_model_output
             and tu.get_non_tensor_data(data, "timestep_staging_prefetch", default=False)
         )
+        host_pool_bytes = tu.get_non_tensor_data(data, "timestep_pinned_pool_max_bytes", default=0)
         tu.assign_non_tensor(data, sp_size=self.ulysses_sequence_parallel_size)
         tu.assign_non_tensor(data, use_dynamic_bsz=False)
 
@@ -1166,7 +1232,13 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
             tu.assign_non_tensor(micro_batch, gradient_accumulation_steps=gradient_accumulation_steps)
             if stage_inputs:
                 timestep_batches = self._iter_staged_steps(
-                    micro_batch, step_fields, shared_keys, num_timesteps, chunk_size, prefetch=prefetch
+                    micro_batch,
+                    step_fields,
+                    shared_keys,
+                    num_timesteps,
+                    chunk_size,
+                    prefetch=prefetch,
+                    host_pool_bytes=host_pool_bytes,
                 )
             else:
                 timestep_batches = itertools.repeat(micro_batch.to(get_device_id()), num_timesteps)

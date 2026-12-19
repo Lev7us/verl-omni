@@ -271,6 +271,8 @@ class FSDPDiffusionActorConfig(DiffusionActorConfig):
     timestep_staging_chunk_size: int = 1
     # Double-buffer staged training inputs on CUDA.
     timestep_staging_prefetch: bool = False
+    # Maximum bytes retained in the pinned staging arena per actor worker. Zero disables pooling.
+    timestep_pinned_pool_max_bytes: int = 0
     # Defer FSDP reduce-scatter until the last (micro-batch, timestep) backward.
     # Off by default: unsharded grads sit on GPU until that last backward.
     use_no_sync_for_gradient_accumulation: bool = False

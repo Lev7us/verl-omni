@@ -337,6 +337,7 @@ def test_public_trainer_override_reaches_actor_worker(enabled):
                 "actor_rollout_ref.actor.enable_timestep_staging=true",
                 "actor_rollout_ref.actor.timestep_staging_chunk_size=3",
                 "actor_rollout_ref.actor.timestep_staging_prefetch=true",
+                "actor_rollout_ref.actor.timestep_pinned_pool_max_bytes=1048576",
             ]
         )
     with initialize_config_dir(config_dir=str(config_dir), version_base=None):
@@ -345,6 +346,8 @@ def test_public_trainer_override_reaches_actor_worker(enabled):
     actor = omega_conf_to_dataclass(cfg.actor_rollout_ref.actor)
     assert actor.enable_timestep_staging is enabled
     assert actor.timestep_staging_prefetch is enabled
+    expected_pool_bytes = 1048576 if enabled else 0
+    assert actor.timestep_pinned_pool_max_bytes == expected_pool_bytes
     assert type(actor.engine) is FSDPEngineConfig
     ref = omega_conf_to_dataclass(cfg.actor_rollout_ref.ref)
     assert not ref.enable_timestep_staging
@@ -360,6 +363,7 @@ def test_public_trainer_override_reaches_actor_worker(enabled):
                 tu.get_non_tensor_data(data, "enable_timestep_staging", default=None),
                 tu.get_non_tensor_data(data, "timestep_staging_chunk_size", default=None),
                 tu.get_non_tensor_data(data, "timestep_staging_prefetch", default=None),
+                tu.get_non_tensor_data(data, "timestep_pinned_pool_max_bytes", default=None),
             )
         )
         return None
@@ -371,9 +375,10 @@ def test_public_trainer_override_reaches_actor_worker(enabled):
         enable_timestep_staging=not enabled,
         timestep_staging_chunk_size=17,
         timestep_staging_prefetch=not enabled,
+        timestep_pinned_pool_max_bytes=42,
     )
     unwrap(ActorRolloutRefWorker.update_actor)(worker, batch)
-    assert received == [(enabled, 3 if enabled else 1, enabled)]
+    assert received == [(enabled, 3 if enabled else 1, enabled, expected_pool_bytes)]
 
 
 @pytest.mark.parametrize(
@@ -395,6 +400,24 @@ def test_invalid_timestep_prefetch_config(overrides, match):
         cfg = compose(
             config_name="diffusion_trainer",
             overrides=["actor_rollout_ref.actor.timestep_staging_prefetch=true", *overrides],
+        )
+    with pytest.raises(ValueError, match=match):
+        validate_config(cfg)
+
+
+@pytest.mark.parametrize(
+    "budget,match",
+    [(-1, "non-negative integer"), (1048576, "requires timestep_staging_prefetch")],
+)
+def test_invalid_pinned_pool_config(budget, match):
+    config_dir = Path(verl_omni.__file__).parent / "trainer/config"
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        cfg = compose(
+            config_name="diffusion_trainer",
+            overrides=[
+                "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=2",
+                f"actor_rollout_ref.actor.timestep_pinned_pool_max_bytes={budget}",
+            ],
         )
     with pytest.raises(ValueError, match=match):
         validate_config(cfg)

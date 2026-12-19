@@ -1060,6 +1060,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             enable_timestep_staging=self.config.actor.get("enable_timestep_staging", False),
             timestep_staging_chunk_size=self.config.actor.get("timestep_staging_chunk_size", 1),
             timestep_staging_prefetch=self.config.actor.get("timestep_staging_prefetch", False),
+            timestep_pinned_pool_max_bytes=self.config.actor.get("timestep_pinned_pool_max_bytes", 0),
         )
         tu.assign_non_tensor(
             data,
