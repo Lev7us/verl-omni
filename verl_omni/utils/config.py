@@ -358,6 +358,11 @@ def _validate_diffusion_colocate_async(config: Any) -> None:
 
 
 def _validate_timestep_staging(config: Any) -> None:
+    pool_bytes = _select(config, "actor_rollout_ref.actor.timestep_pinned_pool_max_bytes", 0)
+    if isinstance(pool_bytes, bool) or not isinstance(pool_bytes, int) or pool_bytes < 0:
+        raise ValueError("actor.timestep_pinned_pool_max_bytes must be a non-negative integer.")
+    if pool_bytes and not _select(config, "actor_rollout_ref.actor.timestep_staging_prefetch", False):
+        raise ValueError("actor.timestep_pinned_pool_max_bytes requires timestep_staging_prefetch=true.")
     if _select(config, "actor_rollout_ref.actor.timestep_staging_prefetch", False):
         if not _select(config, "actor_rollout_ref.actor.enable_timestep_staging", False):
             raise ValueError("actor.timestep_staging_prefetch requires enable_timestep_staging=true.")

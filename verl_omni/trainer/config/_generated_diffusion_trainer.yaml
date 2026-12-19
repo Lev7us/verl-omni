@@ -145,6 +145,7 @@ actor_rollout_ref:
     enable_timestep_staging: false
     timestep_staging_chunk_size: 1
     timestep_staging_prefetch: false
+    timestep_pinned_pool_max_bytes: 0
     use_no_sync_for_gradient_accumulation: false
     grad_clip: 1.0
   ref:
